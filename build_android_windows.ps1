@@ -1,30 +1,30 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-Build the 502-fixed standard debug Android APK on Windows x64 from an installed toolchain.
+Build the 502 + continuous-playback fixed standard debug Android APK on Windows x64.
 
 .DESCRIPTION
-Expected layout (same as analysis/local-android-build.md):
-  <ToolchainRoot>\jdk\zulu17.62.17-ca-jdk17.0.17-win_x64
-  <ToolchainRoot>\go-root\go\bin\go.exe
-  <ToolchainRoot>\gradle-root\gradle-8.13\bin\gradle.bat
-  <ToolchainRoot>\android-sdk\{platforms\android-36,build-tools\35.0.0,ndk\27.2.12479018}
-Defaults are E:\hg-toolchain and the short-path junction E:\hg-src pointing to the source snapshot.
-The script only sets environment variables for its own process; it does not change system settings.
+Expected toolchain layout (all installed under E:\hg-toolchain by the previous session):
+  jdk\zulu17.62.17-ca-jdk17.0.17-win_x64
+  go-root\go\bin\go.exe
+  gradle-root\gradle-8.13\bin\gradle.bat
+  android-sdk\{platforms\android-36,build-tools\35.0.0,ndk\27.2.12479018}
+Defaults use E:\hg-toolchain and the short-path junction E:\hg-src pointing to the source snapshot.
+The script only sets environment variables for its own process. It performs a clean Gradle build
+so AGP's incremental packager cannot leave stale local-entry gaps from previous APKs.
 #>
 [CmdletBinding()]
 param(
     [string]$ToolchainRoot = 'E:\hg-toolchain',
     [string]$SourceRoot = 'E:\hg-src',
-    [string]$CoreVersion = '0.2.188-889dab3cb15248f91ae5f12bd04784b3ee600474',
+    [string]$CoreVersion = '0.2.189-502fix4-cb9ed0ef64',
     [string]$OutputApk = '',
     [switch]$SkipGoTests
 )
 
 $ErrorActionPreference = 'Stop'
-# Windows PowerShell 5.1 has no $PSScriptRoot while evaluating param defaults.
 if (-not $OutputApk) {
-    $OutputApk = Join-Path $PSScriptRoot '..\dist\hongguo-tv-0.2.188-502fix-debug.apk'
+    $OutputApk = Join-Path $PSScriptRoot '..\dist\hongguo-tv-0.2.189-502fix4-debug.apk'
 }
 
 function Require-File([string]$Path, [string]$Label) {
@@ -50,7 +50,6 @@ if (-not (Test-Path -LiteralPath (Join-Path $SourceRoot 'core\cmd\hongguotv\seri
     throw "SourceRoot does not look like hongguo-tv source: $SourceRoot"
 }
 
-# Build-process environment only.
 $env:JAVA_HOME = $jdk
 $env:ANDROID_HOME = $sdk
 $env:ANDROID_SDK_ROOT = $sdk
@@ -98,7 +97,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "$($target.Abi) Go core build failed" }
     }
 
-    # Web assets and the Android shell/dependencies are packaged into the APK here.
+    Write-Host '== Gradle clean ==' -ForegroundColor Cyan
+    & $gradle --no-daemon --max-workers=1 --console=plain -p android :app:clean
+    if ($LASTEXITCODE -ne 0) { throw 'Gradle clean failed' }
+
     Write-Host '== Gradle assembleStandardDebug ==' -ForegroundColor Cyan
     & $gradle --no-daemon --max-workers=1 --console=plain -p android :app:assembleStandardDebug
     if ($LASTEXITCODE -ne 0) { throw 'Gradle build failed' }

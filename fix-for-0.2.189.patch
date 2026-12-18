@@ -1,0 +1,356 @@
+diff --git a/core/cmd/hongguotv/minireel.go b/core/cmd/hongguotv/minireel.go
+--- a/core/cmd/hongguotv/minireel.go
++++ b/core/cmd/hongguotv/minireel.go
+@@ -155,6 +155,7 @@
+ 	ready        bool
+ 	pending      *miniReelPlaybackDeviceRegistration
+ 	refreshAfter time.Time
++	refreshGap   time.Duration
+ }
+ 
+ type miniReelPlaybackDeviceRegistration struct {
+@@ -164,7 +165,7 @@
+ }
+ 
+ func newMiniReelPlaybackDeviceCache(register func() (miniReelDevice, error)) *miniReelPlaybackDeviceCache {
+-	return &miniReelPlaybackDeviceCache{register: register}
++	return &miniReelPlaybackDeviceCache{register: register, refreshGap: miniReelIdentityRefreshGap}
+ }
+ 
+ func (c *miniReelPlaybackDeviceCache) get(ctx context.Context) (miniReelDevice, error) {
+@@ -219,7 +220,11 @@
+ 	}
+ 	// Count failed registrations too, so a service outage cannot turn concurrent
+ 	// play/prefetch requests into an unbounded registration loop.
+-	c.refreshAfter = now.Add(miniReelIdentityRefreshGap)
++	gap := c.refreshGap
++	if gap <= 0 {
++		gap = miniReelIdentityRefreshGap
++	}
++	c.refreshAfter = now.Add(gap)
+ 	pending := c.startRegistrationLocked()
+ 	c.mu.Unlock()
+ 	log.Printf("[minireel] refreshing anonymous playback identity after repeated HTTP 200 empty responses")
+diff --git a/core/cmd/hongguotv/minireel_mobile_v5.go b/core/cmd/hongguotv/minireel_mobile_v5.go
+--- a/core/cmd/hongguotv/minireel_mobile_v5.go
++++ b/core/cmd/hongguotv/minireel_mobile_v5.go
+@@ -19,6 +19,7 @@
+ const miniReelMobileV5UA = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)"
+ const miniReelMobileV5RecoveryUA = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+ const miniReelMobileV5MaxJSON = 2 << 20
++const miniReelMobileV5IdentityRefreshGap = 30 * time.Second
+ 
+ type miniReelV5EmptyResponseError struct {
+ 	retryAfter bool
+@@ -39,8 +40,17 @@
+ 	client            *http.Client
+ }
+ 
++func newProductionMobileV5() *miniReelMobileV5Source {
++	identity := newMiniReelPlaybackDeviceCache(registerMiniReelPlaybackDevice)
++	// A confirmed empty model can mean this anonymous identity has no remaining
++	// playback quota. Rotation is only attempted after the same-identity paths
++	// fail, and the shorter gap still bounds registrations during an outage.
++	identity.refreshGap = miniReelMobileV5IdentityRefreshGap
++	return &miniReelMobileV5Source{endpoint: miniReelMobileV5PrimaryEndpoint, alternateEndpoint: miniReelMobileV5AlternateEndpoint, identity: identity}
++}
++
+ // Independent anonymous session, never an account or legacy one-shot identity.
+-var productionMobileV5 = &miniReelMobileV5Source{endpoint: miniReelMobileV5PrimaryEndpoint, alternateEndpoint: miniReelMobileV5AlternateEndpoint, identity: newMiniReelPlaybackDeviceCache(registerMiniReelPlaybackDevice)}
++var productionMobileV5 = newProductionMobileV5()
+ 
+ func miniReelMobileV5Query(d miniReelDevice) url.Values {
+ 	return url.Values{"aid": {"8662"}, "app_name": {"novelread"}, "version_code": {"74332"}, "version_name": {"7.4.3.32"}, "manifest_version_code": {"74332"}, "channel": {"vivo_8662_64"}, "device_platform": {"android"}, "device_type": {"PGT-AN10"}, "os_version": {"12"}, "update_version_code": {"74332"}, "iid": {d.installID}, "cdid": {d.cdid}, "device_id": {d.deviceID}}
+@@ -61,31 +71,78 @@
+ 	if err != nil {
+ 		return nil, wrapPlaybackPreparation(err, "device_register", "DEVICE_REGISTER_FAILED")
+ 	}
++	options, e, identityMiss := s.optionsWithIdentity(ctx, vid, codecMode, contentType, d)
++	if e == nil {
++		return options, nil
++	}
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++	if !identityMiss {
++		return nil, e
++	}
++	// The primary, alternate and recovery endpoints all returned an actual
++	// empty body with this identity. Rotate it once before falling through to
++	// the other providers. A Retry-After response and non-empty wrong-episode
++	// payloads are not identity misses and never reach this branch.
++	replacement, refreshErr := s.identity.refreshAfterEmpty(ctx, d)
++	if refreshErr != nil {
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++		return nil, e
++	}
++	if replacement == d {
++		return nil, e
++	}
++	options, retryErr, _ := s.optionsWithIdentity(ctx, vid, codecMode, contentType, replacement)
++	if retryErr == nil {
++		return options, nil
++	}
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++	return nil, retryErr
++}
++
++// optionsWithIdentity performs the established same-identity recovery order:
++// primary POST, alternate POST, then the signed body-less video_tab GET. The
++// final bool reports that every response was a confirmed empty body, so the
++// caller may rotate the anonymous identity exactly once.
++func (s *miniReelMobileV5Source) optionsWithIdentity(ctx context.Context, vid, codecMode, contentType string, d miniReelDevice) ([]miniReelOption, error, bool) {
+ 	options, e := s.request(ctx, s.endpoint, vid, codecMode, contentType, d)
+ 	if e == nil {
+-		return options, nil
++		return options, nil, false
+ 	}
+ 	// v7.7 treats an HTTP 200 empty body as a domain-specific failure. Retry
+ 	// the same signed request on the alternate host, keeping the same
+ 	// registered identity. Only after both V5 hosts return an empty body do we
+ 	// try the signed bodyless video_tab recovery with that same identity.
+-	if errors.Is(e, errMiniReelVideoModelEmpty) && !miniReelV5EmptyBackoff(e) && s.alternateEndpoint != "" {
++	var primaryEmpty *miniReelV5EmptyResponseError
++	if errors.As(e, &primaryEmpty) && !primaryEmpty.retryAfter && s.alternateEndpoint != "" {
+ 		alternate, alternateErr := s.request(ctx, s.alternateEndpoint, vid, codecMode, contentType, d)
+ 		if alternateErr == nil {
+-			return alternate, nil
+-		}
+-		if errors.Is(alternateErr, errMiniReelVideoModelEmpty) && !miniReelV5EmptyBackoff(alternateErr) {
+-			if recovered, recoveryErr := s.recoverVideoTab(ctx, vid, codecMode, d); recoveryErr == nil && len(recovered) > 0 {
+-				return recovered, nil
+-			} else if ctx.Err() != nil {
+-				return nil, ctx.Err()
++			return alternate, nil, false
++		}
++		var alternateEmpty *miniReelV5EmptyResponseError
++		if errors.As(alternateErr, &alternateEmpty) && !alternateEmpty.retryAfter {
++			recovered, recoveryErr := s.recoverVideoTab(ctx, vid, codecMode, d)
++			if recoveryErr == nil && len(recovered) > 0 {
++				return recovered, nil, false
+ 			}
++			if ctx.Err() != nil {
++				return nil, ctx.Err(), false
++			}
++			var recoveryEmpty *miniReelV5EmptyResponseError
++			if errors.As(recoveryErr, &recoveryEmpty) && !recoveryEmpty.retryAfter {
++				return nil, e, true
++			}
+ 		}
+ 	}
+ 	if ctx.Err() != nil {
+-		return nil, ctx.Err()
+-	}
+-	return nil, e
++		return nil, ctx.Err(), false
++	}
++	return nil, e, false
+ }
+ 
+ func (s *miniReelMobileV5Source) request(ctx context.Context, endpoint, vid, codecMode, contentType string, d miniReelDevice) (options []miniReelOption, err error) {
+@@ -203,8 +260,11 @@
+ 		return nil, fmt.Errorf("MiniReel video_tab recovery HTTP %d", response.StatusCode)
+ 	}
+ 	data, err := miniReelReadLimited(response.Body, miniReelMaxJSONBytes)
+-	if err != nil || len(bytes.TrimSpace(data)) == 0 {
+-		return nil, errMiniReelVideoModelEmpty
++	if err != nil {
++		return nil, err
++	}
++	if len(bytes.TrimSpace(data)) == 0 {
++		return nil, &miniReelV5EmptyResponseError{retryAfter: strings.TrimSpace(response.Header.Get("Retry-After")) != ""}
+ 	}
+ 	var root map[string]any
+ 	decoder := json.NewDecoder(bytes.NewReader(data))
+diff --git a/core/cmd/hongguotv/minireel_mobile_v5_test.go b/core/cmd/hongguotv/minireel_mobile_v5_test.go
+--- a/core/cmd/hongguotv/minireel_mobile_v5_test.go
++++ b/core/cmd/hongguotv/minireel_mobile_v5_test.go
+@@ -199,6 +199,41 @@
+ 	}
+ }
+ 
++func TestMiniReelMobileV5RefreshesIdentityAfterConfirmedEmptyChain(t *testing.T) {
++	registered := 0
++	var devices []string
++	client := &http.Client{Transport: miniReelTestRoundTripper(func(r *http.Request) (*http.Response, error) {
++		deviceID := r.URL.Query().Get("device_id")
++		devices = append(devices, deviceID)
++		header := make(http.Header)
++		// The first identity gets a real HTTP 200 empty body from the primary
++		// POST, alternate POST and video_tab GET. Only the replacement identity
++		// returns a model, proving rotation is a response to confirmed empties.
++		if deviceID == "101" {
++			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(" \n")), Header: header}, nil
++		}
++		if deviceID != "102" {
++			t.Fatalf("unexpected replacement identity %q", deviceID)
++		}
++		data, _ := json.Marshal(map[string]any{"code": 0, "data": map[string]any{"123": map[string]any{"video_model": codecFallbackModel("h265", "123", 90)}}})
++		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(data)), Header: header}, nil
++	})}
++	source := mobileV5Fixture(client, &registered)
++	for attempt := 0; attempt < 2; attempt++ {
++		options, err := source.options(context.Background(), "123", "default", "1004")
++		if err != nil || len(options) != 1 || options[0].Codec != "h265" {
++			t.Fatalf("attempt %d: options=%d err=%v", attempt, len(options), err)
++		}
++	}
++	if registered != 2 {
++		t.Fatalf("registrations = %d, want one replacement identity", registered)
++	}
++	wantDevices := []string{"101", "101", "101", "102", "102"}
++	if !reflect.DeepEqual(devices, wantDevices) {
++		t.Fatalf("device sequence = %v, want %v", devices, wantDevices)
++	}
++}
++
+ func TestMiniReelMobileV5V77FallbackOrderAndSameIdentity(t *testing.T) {
+ 	for _, mode := range []string{"alternate", "video-tab"} {
+ 		t.Run(mode, func(t *testing.T) {
+diff --git a/core/cmd/hongguotv/series_detail_sign.go b/core/cmd/hongguotv/series_detail_sign.go
+--- a/core/cmd/hongguotv/series_detail_sign.go
++++ b/core/cmd/hongguotv/series_detail_sign.go
+@@ -7,8 +7,9 @@
+ )
+ 
+ const (
+-	seriesDetailPreloadPath = "/novel/player/multi_video_detail/preload/v1"
+-	seriesDetailSinglePath  = "/novel/player/video_detail/v1/"
++	seriesDetailPreloadPath  = "/novel/player/multi_video_detail/preload/v1"
++	seriesDetailSinglePath   = "/novel/player/video_detail/v1/"
++	seriesDetailVideoTabPath = "/reading/bookapi/video_tab/multi_video_detail/v/"
+ )
+ 
+ // The existing Passport envelope now returns an empty body for this public
+diff --git a/core/cmd/hongguotv/series_directory.go b/core/cmd/hongguotv/series_directory.go
+--- a/core/cmd/hongguotv/series_directory.go
++++ b/core/cmd/hongguotv/series_directory.go
+@@ -5,6 +5,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"net/http"
++	"net/url"
+ 	"strconv"
+ 	"time"
+ )
+@@ -100,7 +101,21 @@
+ 		"biz_param": map[string]any{"caller_scene": "single_col", "detail_page_version": 0, "from_video_id": "", "need_all_video_definition": false, "need_mp4_align": false, "source": 4, "video_id_type": 1},
+ 	})
+ 	if err != nil {
+-		return SeriesDetailResult{}, err
++		if ctx.Err() != nil {
++			return SeriesDetailResult{}, ctx.Err()
++		}
++		// A third, independent directory endpoint became necessary when both
++		// POST detail profiles started returning confirmed HTTP 200 empty
++		// bodies. It uses the existing signed Passport GET profile and exposes
++		// the complete ordered list at data.video_detail_data[seriesID].video_data.
++		payload, err = c.cloudJSON(ctx, seriesDetailVideoTabPath, http.MethodGet, url.Values{
++			"video_series_id": {seriesID}, "vs_id_type": {"1"}, "from_video_id": {""},
++			"source": {""}, "query": {""}, "screen_width_px": {"1080"}, "is_horizontal_screen": {"false"},
++		}, nil)
++		if err != nil {
++			return SeriesDetailResult{}, err
++		}
++		return parseVideoTabSeriesDirectory(payload, seriesID)
+ 	}
+ 	return parseSingleSeriesDirectory(payload, seriesID)
+ }
+@@ -114,6 +129,26 @@
+ func parseSingleSeriesDirectory(payload map[string]any, seriesID string) (SeriesDetailResult, error) {
+ 	entry, _ := asMap(payload["data"])
+ 	return parseSeriesDirectoryEntry(payload["code"], entry, seriesID)
++}
++
++func parseVideoTabSeriesDirectory(payload map[string]any, seriesID string) (SeriesDetailResult, error) {
++	invalid := func() (SeriesDetailResult, error) {
++		return SeriesDetailResult{}, errors.New("分集目录不完整或身份不一致，请重试")
++	}
++	if asString(payload["code"]) != "0" {
++		return invalid()
++	}
++	data, _ := asMap(payload["data"])
++	detailData, _ := asMap(data["video_detail_data"])
++	entry, ok := asMap(detailData[seriesID])
++	if !ok {
++		return invalid()
++	}
++	video, ok := asMap(entry["video_data"])
++	if !ok {
++		return invalid()
++	}
++	return parseSeriesDirectoryEntry(payload["code"], map[string]any{"video_data": video}, seriesID)
+ }
+ 
+ func parseSeriesDirectoryEntry(code any, entry map[string]any, seriesID string) (SeriesDetailResult, error) {
+diff --git a/core/cmd/hongguotv/series_directory_test.go b/core/cmd/hongguotv/series_directory_test.go
+--- a/core/cmd/hongguotv/series_directory_test.go
++++ b/core/cmd/hongguotv/series_directory_test.go
+@@ -384,3 +384,63 @@
+ 		})
+ 	}
+ }
++
++func TestSeriesDirectoryVideoTabFallbackAfterEmptyDetailProfiles(t *testing.T) {
++	for _, mode := range []string{"valid", "partial", "wrong", "business"} {
++		t.Run(mode, func(t *testing.T) {
++			var calls []string
++			c := newHongguoClient()
++			c.httpClient.Transport = miniReelTestRoundTripper(func(r *http.Request) (*http.Response, error) {
++				calls = append(calls, r.URL.Path)
++				body := ""
++				switch r.URL.Path {
++				case "/detail":
++					body = directoryWebPage([]string{"v1_preview"})
++				case seriesDetailPreloadPath, seriesDetailSinglePath:
++					// Both POST detail profiles currently return HTTP 200 with
++					// zero bytes, mapped to errPassportEmptyResponse.
++					body = ""
++				case seriesDetailVideoTabPath:
++					if r.Method != http.MethodGet || r.URL.Query().Get("video_series_id") != directoryFixtureID ||
++						r.URL.Query().Get("vs_id_type") != "1" || r.URL.Query().Get("screen_width_px") != "1080" ||
++						r.URL.Query().Get("is_horizontal_screen") != "false" {
++						t.Fatal("non-conforming video_tab directory request")
++					}
++					if r.Header.Get("X-Tt-Token") != "" || r.Header.Get("Cookie") != "" {
++						t.Fatal("anonymous directory borrowed user account")
++					}
++					p := directoryFixture(t)
++					detail := p["data"].(map[string]any)[directoryFixtureID]
++					envelope := map[string]any{"code": json.Number("0"), "data": map[string]any{"video_detail_data": map[string]any{directoryFixtureID: detail}}}
++					switch mode {
++					case "partial":
++						detail.(map[string]any)["video_data"].(map[string]any)["video_list"] = detail.(map[string]any)["video_data"].(map[string]any)["video_list"].([]any)[:3]
++					case "wrong":
++						detail.(map[string]any)["video_data"].(map[string]any)["series_id_str"] = "9000000000000000002"
++					case "business":
++						envelope["code"] = json.Number("403")
++					}
++					b, _ := json.Marshal(envelope)
++					body = string(b)
++				default:
++					t.Fatalf("unexpected directory request %s", r.URL.Path)
++				}
++				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
++			})
++			d, err := c.SeriesDetail(context.Background(), directoryFixtureID)
++			wantCalls := "/detail," + seriesDetailPreloadPath + "," + seriesDetailSinglePath + "," + seriesDetailVideoTabPath
++			if strings.Join(calls, ",") != wantCalls {
++				t.Fatalf("unexpected fallback sequence: %v", calls)
++			}
++			if mode != "valid" {
++				if err == nil || len(d.Episodes) != 0 {
++					t.Fatal("invalid video_tab directory became a partial success")
++				}
++				return
++			}
++			if err != nil || len(d.Episodes) != 5 || d.VidList[3] != "9000000000000000014" || d.Title != "网页片名" || len(d.Reviews) != 1 {
++				t.Fatalf("video_tab directory recovery failed: err=%v count=%d", err, len(d.Episodes))
++			}
++		})
++	}
++}
